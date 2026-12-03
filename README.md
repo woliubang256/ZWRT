@@ -133,6 +133,15 @@ make -j$(nproc)
 
 编译完成后，固件镜像位于 `bin/targets/zte/zx279133/`。
 
+### GitHub Actions 构建
+
+- 推送指向本工作流所在提交的 `sg350h-<版本>` 标签，自动编译 SG350H。
+- 在 **Build ZWRT firmware → Run workflow** 手动选择包含改动的分支，填写设备 Profile（`sg350h` 是 `star_sg350h` 的简写）和版本号。手动入口要求默认分支也包含该工作流。
+- 无效设备会在准备构建依赖前报错并列出 Profile。版本号会写入固件系统信息和文件名。
+- 构建成功后发布镜像、包清单和 SHA-256 校验文件。手动构建使用独立的 `manual-*` 预发行标签；`zte_g7615` 当前只发布 RAM 启动镜像，不能作为 sysupgrade 镜像刷写。
+
+STAR SG350H 固件内置 [Vantage](https://github.com/anothaDev/luci-theme-vantage) LuCI 主题和简体中文翻译。首次启动默认使用 Vantage；保留配置升级时沿用已有主题。Design 和 Bootstrap 仍可手动切换。这里仅内置主题，不包含可选的 Vantage 仪表盘。
+
 ---
 
 ## 致谢与许可

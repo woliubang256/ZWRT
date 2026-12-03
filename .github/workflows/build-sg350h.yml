@@ -1,0 +1,233 @@
+name: Build ZWRT firmware
+
+on:
+  push:
+    tags:
+      - 'sg350h-*'
+  workflow_dispatch:
+    inputs:
+      device:
+        description: Device profile (e.g. sg350h or zte_f7005mv3)
+        required: true
+        type: string
+        default: sg350h
+      version:
+        description: Firmware version (e.g. 1.2.3 or 1.2.3-rc1)
+        required: true
+        type: string
+
+# The build does not receive release write access.
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    # Ignore tag deletion events.
+    if: github.event_name == 'workflow_dispatch' || github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    outputs:
+      device: ${{ steps.request.outputs.device }}
+      version: ${{ steps.request.outputs.version }}
+      release_tag: ${{ steps.request.outputs.release_tag }}
+      image_type: ${{ steps.request.outputs.image_type }}
+
+    steps:
+      - name: Check out the selected commit
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate the requested device and version
+        id: request
+        env:
+          INPUT_DEVICE: ${{ inputs.device }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            device="${INPUT_DEVICE,,}"
+            version="$INPUT_VERSION"
+          else
+            device=star_sg350h
+            version="${GITHUB_REF_NAME#sg350h-}"
+          fi
+          if [[ "$device" == sg350h ]]; then
+            device=star_sg350h
+          fi
+          if [[ ! "$version" =~ ^[A-Za-z0-9][A-Za-z0-9.+_-]{0,47}$ ]]; then
+            echo 'Invalid firmware version: use up to 48 letters, digits, dots, +, _ or hyphens, starting with a letter or digit.' >&2
+            exit 1
+          fi
+
+          profiles="$(find target/linux/zte/image -name '*.mk' -type f -exec \
+            awk '$1 == "TARGET_DEVICES" && $2 == "+=" { for (i=3; i<=NF && $i !~ /^#/; i++) print $i }' {} + | sort -u)"
+          if [[ ! "$device" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || ! grep -Fxq -- "$device" <<< "$profiles"; then
+            printf 'Unknown ZTE ZX279133 device profile: %s\nSupported profiles:\n%s\n' "$device" "$profiles" >&2
+            exit 1
+          fi
+
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            # Keep manually published tags outside the automatic build trigger.
+            tag="manual-$device-$version-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          else
+            tag="$GITHUB_REF_NAME"
+          fi
+          if ! git check-ref-format "refs/tags/$tag"; then
+            echo 'Firmware version does not produce a valid Git tag.' >&2
+            exit 1
+          fi
+
+          image_type=sysupgrade
+          # This profile currently has no flashable image in the source tree.
+          if [[ "$device" == zte_g7615 ]]; then
+            image_type=ram-boot
+          fi
+          {
+            printf 'device=%s\n' "$device"
+            printf 'version=%s\n' "$version"
+            printf 'release_tag=%s\n' "$tag"
+            printf 'image_type=%s\n' "$image_type"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install firmware build dependencies
+        run: |
+          # Free space on the hosted runner for the toolchain and kernel.
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            asciidoc autoconf automake autopoint bc binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk \
+            gcc-multilib g++-multilib gettext git gperf help2man intltool libelf-dev \
+            libglib2.0-dev libgmp-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev llvm ninja-build patch pkgconf \
+            python3 python3-dev python3-docutils python3-pip python3-ply python3-pyelftools \
+            rsync swig texinfo unzip wget xxd zlib1g-dev zstd
+          df -h .
+
+      - name: Set up pinned feeds and configure the requested device
+        env:
+          DEVICE_PROFILE: ${{ steps.request.outputs.device }}
+          FIRMWARE_VERSION: ${{ steps.request.outputs.version }}
+          IMAGE_TYPE: ${{ steps.request.outputs.image_type }}
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          {
+            printf '%s\n' CONFIG_TARGET_zte=y CONFIG_TARGET_zte_zx279133=y
+            printf 'CONFIG_TARGET_zte_zx279133_DEVICE_%s=y\n' "$DEVICE_PROFILE"
+            printf '%s\n' CONFIG_IMAGEOPT=y CONFIG_VERSIONOPT=y CONFIG_VERSION_FILENAMES=y
+            printf 'CONFIG_VERSION_NUMBER="%s"\n' "$FIRMWARE_VERSION"
+            if [[ "$IMAGE_TYPE" == ram-boot ]]; then
+              printf '%s\n' CONFIG_TARGET_ROOTFS_INITRAMFS=y
+            fi
+          } > .config
+          make defconfig
+          grep -Fx "CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE_PROFILE}=y" .config
+          test "$(grep -Ec '^CONFIG_TARGET_.*_DEVICE_.*=y$' .config)" -eq 1
+          grep -Fx "CONFIG_VERSION_NUMBER=\"$FIRMWARE_VERSION\"" .config
+          grep -Fx 'CONFIG_VERSION_FILENAMES=y' .config
+          if [[ "$DEVICE_PROFILE" == star_sg350h ]]; then
+            grep -Fx 'CONFIG_PACKAGE_luci-theme-vantage=y' .config
+          fi
+
+      - name: Download and build
+        run: |
+          make -j8 download
+          make -j"$(nproc)" V=s
+
+      - name: Verify and collect the firmware
+        env:
+          DEVICE_PROFILE: ${{ steps.request.outputs.device }}
+          FIRMWARE_VERSION: ${{ steps.request.outputs.version }}
+          IMAGE_TYPE: ${{ steps.request.outputs.image_type }}
+        run: |
+          shopt -s nullglob
+          target=bin/targets/zte/zx279133
+          if [[ "$IMAGE_TYPE" == ram-boot ]]; then
+            images=("$target"/*-"${DEVICE_PROFILE}"-initramfs.itb)
+          else
+            images=("$target"/*-"${DEVICE_PROFILE}"-*-sysupgrade.bin)
+          fi
+          manifests=("$target"/*.manifest)
+          if (( ${#images[@]} != 1 || ${#manifests[@]} != 1 )); then
+            echo "Expected exactly one $DEVICE_PROFILE $IMAGE_TYPE image and one package manifest." >&2
+            ls -l "$target"
+            exit 1
+          fi
+          test -s "${images[0]}"
+          filename="${images[0]##*/}"
+          # OpenWrt's image prefix lowercases and turns underscores into hyphens.
+          filename_version="${FIRMWARE_VERSION,,}"
+          filename_version="${filename_version//_/-}"
+          if [[ "$filename" != *-"$filename_version"-* ]]; then
+            echo "The firmware filename does not contain the configured version: $filename" >&2
+            exit 1
+          fi
+          if [[ "$DEVICE_PROFILE" == star_sg350h ]]; then
+            grep -E '^luci-theme-vantage[[:space:]]' "${manifests[0]}"
+          fi
+          {
+            printf '### LuCI apps: %s (%s)\n\n' "$DEVICE_PROFILE" "$FIRMWARE_VERSION"
+            awk '$1 ~ /^luci-app-/ { print "- `" $1 "`" }' "${manifests[0]}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p release-assets
+          cp -- "${images[0]}" "${manifests[0]}" release-assets/
+          (
+            cd release-assets
+            sha256sum -- "${images[0]##*/}" "${manifests[0]##*/}" > sha256sums
+            sha256sum -c sha256sums
+          )
+
+      - name: Keep a copy in the workflow run
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-firmware-${{ github.run_id }}
+          path: release-assets/
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Get verified firmware assets
+        uses: actions/download-artifact@v4
+        with:
+          name: zwrt-firmware-${{ github.run_id }}
+          path: release-assets
+
+      - name: Publish a non-latest prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEVICE_PROFILE: ${{ needs.build.outputs.device }}
+          FIRMWARE_VERSION: ${{ needs.build.outputs.version }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
+          IMAGE_TYPE: ${{ needs.build.outputs.image_type }}
+        run: |
+          cd release-assets
+          sha256sum -c sha256sums
+          shopt -s nullglob
+          files=(./*.bin ./*.itb ./*.manifest ./sha256sums)
+          test "${#files[@]}" -eq 3
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            tag_options=(--target "$GITHUB_SHA")
+          else
+            tag_options=(--verify-tag)
+          fi
+          note="Device: $DEVICE_PROFILE. Firmware version: $FIRMWARE_VERSION. Source commit: $GITHUB_SHA. Workflow: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID."
+          if [[ "$IMAGE_TYPE" == ram-boot ]]; then
+            note="$note RAM boot only: do not use this image for sysupgrade."
+          fi
+          gh release create "$RELEASE_TAG" "${files[@]}" \
+            --repo "$GITHUB_REPOSITORY" "${tag_options[@]}" \
+            --title "ZWRT $DEVICE_PROFILE $FIRMWARE_VERSION" --notes "$note" \
+            --prerelease --latest=false

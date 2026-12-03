@@ -1,8 +1,28 @@
 #!/bin/sh
-# Fresh installs use Design. Migrate the previous board-default Bootstrap once,
+# Fresh installs use Design (Vantage on STAR SG350H). Migrate the previous board-default Bootstrap once,
 # while preserving another theme selected by the user across upgrades.
 marker="$(uci -q get luci.main.zx279133_theme)"
 [ "$marker" = design-v1 ] && exit 0
+[ "$marker" = vantage-v1 ] && exit 0
+
+. /lib/functions.sh
+
+case "$(board_name):$marker" in
+	star,sg350h:|zte,sg351-sg350-v1.1:|zte,zxslc-sg351-sg350-v1_1:)
+		if [ -f /usr/share/ucode/luci/template/themes/vantage/header.ut ]; then
+			uci -q get luci.themes.Vantage >/dev/null || exit 1
+			case "$(uci -q get luci.main.mediaurlbase)" in
+				""|/luci-static/bootstrap|/luci-static/design)
+					uci -q set luci.main.mediaurlbase=/luci-static/vantage || exit 1
+					;;
+			esac
+			uci -q set luci.main.zx279133_theme=vantage-v1 || exit 1
+			uci -q commit luci || exit 1
+			exit 0
+		fi
+		;;
+esac
+
 uci -q get luci.themes.Design >/dev/null || exit 0
 current="$(uci -q get luci.main.mediaurlbase)"
 if [ -z "$marker" ] || { [ "$marker" = 1 ] && [ "$current" = /luci-static/bootstrap ]; }; then

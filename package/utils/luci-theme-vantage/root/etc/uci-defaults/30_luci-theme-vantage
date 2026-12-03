@@ -1,0 +1,13 @@
+#!/bin/sh
+# Register only. The firmware board defaults select the initial theme.
+uci -q set luci.themes.Vantage=/luci-static/vantage || exit 1
+uci -q commit luci || {
+	uci -q revert luci.themes.Vantage
+	exit 1
+}
+
+# Once a setting is saved in /etc/config/vantage_theme, the package manager
+# puts the packaged copy of that file beside it at every upgrade. That copy
+# holds no setting: one empty section and comments
+rm -f /etc/config/vantage_theme-opkg /etc/config/vantage_theme.apk-new
+exit 0
