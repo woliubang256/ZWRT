@@ -1,0 +1,57 @@
+name: Sync ZWRT upstream
+
+on:
+  schedule:
+    - cron: '17 1 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-zwrt-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'woliubang256/ZWRT'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out the fork
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+          # Use a token with Contents and Workflows write access for upstream workflow changes.
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+
+      - name: Merge upstream into master and sg350h
+        shell: bash
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch --no-tags origin \
+            refs/heads/master:refs/remotes/origin/master \
+            refs/heads/sg350h:refs/remotes/origin/sg350h
+          git fetch --no-tags https://github.com/fxfall/ZWRT.git \
+            refs/heads/master:refs/remotes/upstream/master
+          upstream=$(git rev-parse refs/remotes/upstream/master)
+
+          updates=()
+          for branch in master sg350h; do
+            git switch --detach "refs/remotes/origin/$branch"
+            if git merge-base --is-ancestor "$upstream" HEAD; then
+              echo "$branch already contains upstream $upstream."
+              continue
+            fi
+            if ! git merge -m "Merge fxfall/ZWRT master into $branch" "$upstream"; then
+              echo "::error::Cannot merge upstream $upstream into $branch."
+              exit 1
+            fi
+            updates+=("$(git rev-parse HEAD):refs/heads/$branch")
+          done
+
+          if (( ${#updates[@]} > 0 )); then
+            git push --atomic origin "${updates[@]}"
+          fi
